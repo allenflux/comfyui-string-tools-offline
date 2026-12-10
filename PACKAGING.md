@@ -1,0 +1,15 @@
+# 离线分发记录
+
+- 上游包 `comfyui-string-tools@0.0.6`，作者 Taremin。保留原 MIT 许可证和版权声明。
+- 上游提交 [3c2a3f71c79d91fc31ceece99b150c414eb52913](https://github.com/Taremin/comfyui-string-tools/commit/3c2a3f71c79d91fc31ceece99b150c414eb52913)。Python 入口、前端 JS、TypeScript 入口和许可证已与该提交比对。
+- 官方 [Registry 条目](https://registry.comfy.org/nodes/comfyui-string-tools) 和 [发布 ZIP](https://cdn.comfy.org/taremin/comfyui-string-tools/0.0.6/node.zip)，输入 SHA-256 为 `2d70021be519c1cec16e0ac4c396029a75157e7d8cbb821bb54b88b17241c0b2`。
+- 发布为 `thirdparty/comfyui-string-tools-offline@0.0.6`。保留正常工作流的节点 ID、接口及构建好的浏览器扩展。移除测试钩子、开发测试和 CI 文件。
+- 宿主仅需 ComfyUI 和 Python 标准库 `re`、`random`。ZIP 附带已构建的 JS 和 TypeScript 源码，无编译或安装钩子。
+- 验收用例覆盖动态文本输入顺序、分隔符及固定种子选择。
+
+## Offline acceptance
+
+- Platform: Linux x86_64 (Ubuntu 24.04), 3.12.3 (main, Nov 25 2026, 18:13:16) [GCC 13.3.0] 2.14.1+cpu glibc 2.39.
+- Manager 4.6 and comfy-cli 1.29.0 rejected an incorrect ZIP digest and installed the validated artifact without pip, uv or node install hooks. The tool and application Python distributions were unchanged.
+- ComfyUI registered the expected node IDs with external networking disabled.
+- Representative workflow passed: join two strings using a supplied separator.
