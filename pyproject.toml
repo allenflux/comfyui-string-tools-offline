@@ -1,7 +1,7 @@
 [project]
 name = "comfyui-string-tools-offline"
 description = "ComfyUI String Tools enhances prompt-building workflows by introducing dedicated text-handling nodes to ComfyUI. The extension includes simple and multiline string input nodes, powerful concatenation utilities, and both random and balanced choice selection tools for controlled prompt variation. Designed for users who need flexible, modular, and dynamic text operations within ComfyUI."
-version = "0.0.6"
+version = "0.0.7"
 dependencies = []
 license = {file = "LICENSE"} 
 # classifiers = [
@@ -23,7 +23,8 @@ license = {file = "LICENSE"}
 
 
 [project.urls]
-Repository = "https://github.com/Taremin/comfyui-string-tools"
+Repository = "https://github.com/allenflux/comfyui-string-tools-offline"
+Upstream = "https://github.com/Taremin/comfyui-string-tools"
 #  Used by Comfy Registry https://registry.comfy.org
 Documentation = "https://github.com/Taremin/comfyui-string-tools/wiki"
 "Bug Tracker" = "https://github.com/Taremin/comfyui-string-tools/issues"

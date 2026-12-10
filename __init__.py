@@ -1,5 +1,58 @@
 import random
 import re
+from collections import OrderedDict
+
+from ._offline_memory import check_allocation
+
+_MAX_TEXT_CHARS = 16 * 1024**2
+_MAX_INPUTS = 16_384
+_MAX_DEBUG_NODES = 128
+_MAX_DEBUG_CHOICES = 256
+
+
+def _check_entries(count, operation, *, bytes_per_entry=128):
+    if count > _MAX_INPUTS:
+        raise ValueError(f"{operation} supports up to {_MAX_INPUTS:,} entries. Use smaller lists.")
+    check_allocation(256 + count * bytes_per_entry, "cpu", operation)
+
+
+def _flatten(values, operation):
+    count = sum(len(value) if isinstance(value, list) else 1 for value in values)
+    _check_entries(count, operation)
+    result = []
+    for value in values:
+        if isinstance(value, list):
+            result.extend(value)
+        else:
+            result.append(value)
+    return result
+
+
+def _join(values, separator, operation):
+    characters = sum(map(len, values)) + max(0, len(values) - 1) * len(separator)
+    if characters > _MAX_TEXT_CHARS:
+        raise ValueError(
+            f"{operation} exceeds the {_MAX_TEXT_CHARS:,}-character output limit. "
+            "Reduce the number of inputs or use a shorter separator."
+        )
+    check_allocation(characters * 4 + 256, "cpu", operation)
+    return separator.join(values)
+
+
+def _debug_counts(cache, node_id, choice):
+    # Counts only affect diagnostics.
+    counts, total = cache.get(node_id, (OrderedDict(), 0))
+    counts[choice] = counts.get(choice, 0) + 1
+    counts.move_to_end(choice)
+    if len(counts) > _MAX_DEBUG_CHOICES:
+        counts.popitem(last=False)
+    total += 1
+    if len(node_id) <= 256:
+        cache[node_id] = (counts, total)
+        cache.move_to_end(node_id)
+        if len(cache) > _MAX_DEBUG_NODES:
+            cache.popitem(last=False)
+    return counts, total
 
 # 真の動的入力を実現するための辞書クラス
 class StringToolsOptionalDict(dict):
@@ -21,6 +74,8 @@ class StringToolsOptionalDict(dict):
 
 
 def sort_kwargs_value(basename, kwargs):
+    count = sum(key.startswith(basename) and value is not None for key, value in kwargs.items())
+    _check_entries(count, "String Tools collect dynamic inputs")
     basename_dict = {}
     for key, value in kwargs.items():
         if key.startswith(basename) and value is not None:
@@ -78,6 +133,7 @@ def get_node(kwargs):
 
 
 def calculate_weights_from_prompt(prompt, target_node_id, with_weights_classes, weight_prefix="text"):
+    _check_entries(len(prompt), "String Tools prompt weights")
     # JS 実装 (index.ts) と同様に ID をフラット化してマッチングするための前処理
     # 末尾の数値IDをキーにしたマップを作成する
     flatten_prompt = {}
@@ -88,44 +144,33 @@ def calculate_weights_from_prompt(prompt, target_node_id, with_weights_classes, 
     # ターゲットIDも同様に正規化
     target_id_str = str(target_node_id).split(':')[-1]
 
-    # 再帰的にリーフノードの合計数を数える内部関数
+    memo = {}
+    visiting = set()
+
     def count_leaves(current_id):
-        curr_id_str = str(current_id).split(':')[-1]
-        if not curr_id_str or curr_id_str not in flatten_prompt:
+        key = str(current_id).split(":")[-1]
+        if not key or key not in flatten_prompt:
             return 1
-        
-        node_info = flatten_prompt[curr_id_str]
-        class_type = node_info.get("class_type")
-        
-        # ターゲットクラスの場合
-        if class_type in with_weights_classes:
-            node_inputs = node_info.get("inputs", {})
+        if key in memo:
+            return memo[key]
+        if key in visiting or len(visiting) == 128:
+            raise ValueError("String Tools prompt weights cannot traverse a cyclic or very deep graph.")
+        visiting.add(key)
+        try:
+            node = flatten_prompt[key]
+            relevant_inputs_only = node.get("class_type") in with_weights_classes
             total = 0
-            for key, value in node_inputs.items():
-                if key.startswith(weight_prefix):
-                    if isinstance(value, list) and len(value) >= 2:
-                        total += count_leaves(value[0])
-                    else:
-                        total += 1
-                elif key == "text_list":
-                    if isinstance(value, list) and len(value) >= 2:
-                        total += count_leaves(value[0])
-                    else:
-                        total += 1
-            return max(1, total)
-        
-        # 中間ノードの場合は全入力を再帰探索
-        node_inputs = node_info.get("inputs", {})
-        total = 0
-        has_connections = False
-        for key, value in node_inputs.items():
-            if isinstance(value, list) and len(value) >= 2:
-                has_connections = True
-                total += count_leaves(value[0])
-        
-        if not has_connections:
-            return 1
-        return max(1, total)
+            for name, value in node.get("inputs", {}).items():
+                if relevant_inputs_only and not (name.startswith(weight_prefix) or name == "text_list"):
+                    continue
+                if isinstance(value, list) and len(value) >= 2:
+                    total += count_leaves(value[0])
+                elif relevant_inputs_only:
+                    total += 1
+            memo[key] = max(1, total)
+            return memo[key]
+        finally:
+            visiting.remove(key)
 
     weights = {}
     main_node = flatten_prompt.get(target_id_str)
@@ -209,7 +254,7 @@ class StringToolsConcat:
             separator = str(separator[0]) if separator else ""
             
         values = sort_kwargs_value("text", kwargs)
-        return (separator.join(values),)
+        return (_join(values, separator, "String Tools Concat result"),)
 
 
 class StringToolsConcatList:
@@ -239,13 +284,8 @@ class StringToolsConcatList:
         else:
             sep = str(separator)
         
-        flat_list = []
-        for x in text_list:
-            if isinstance(x, list):
-                flat_list.extend(map(str, x))
-            else:
-                flat_list.append(str(x))
-        return (sep.join(flat_list),)
+        flat_list = list(map(str, _flatten(text_list, "String Tools Concat List inputs")))
+        return (_join(flat_list, sep, "String Tools Concat List result"),)
 
 
 class StringToolsRandomChoice:
@@ -301,12 +341,9 @@ class StringToolsRandomChoiceList:
         if not text_list:
             return ("",)
         
-        flat_list = []
-        for x in text_list:
-            if isinstance(x, list):
-                flat_list.extend(x)
-            else:
-                flat_list.append(x)
+        flat_list = _flatten(text_list, "String Tools Random Choice List inputs")
+        if not flat_list:
+            return ("",)
                 
         s = seed[0] if isinstance(seed, list) else seed
         random.seed(s)
@@ -315,8 +352,7 @@ class StringToolsRandomChoiceList:
 
 
 class StringToolsBalancedChoice(StringToolsRandomChoice):
-    total_count = {}
-    counts = {}
+    debug_counts = OrderedDict()
     debug = False
 
     @classmethod
@@ -339,13 +375,6 @@ class StringToolsBalancedChoice(StringToolsRandomChoice):
         if isinstance(unique_id, list): unique_id = unique_id[0]
         id = str(unique_id) if unique_id is not None else str(node.get("id", ""))
 
-        counts = self.counts.get(id, None)
-        if counts is None:
-            counts = self.counts[id] = {}
-        total_count = self.total_count.get(id, None)
-        if total_count is None:
-            total_count = self.total_count[id] = 0
-
         title = node.get("title", node.get("type", None))
         
         prompt = kwargs.get("prompt", {})
@@ -359,24 +388,20 @@ class StringToolsBalancedChoice(StringToolsRandomChoice):
 
         random.seed(seed)
         choice_idx = random.choices(range(len(values)), weights=weights)[0]
-        choice_text = "_".join(["text", str(choice_idx)])
-        counts[choice_text] = counts.get(choice_text, 0) + 1
-        self.total_count[id] += 1
-        total_weight = sum(weights)
-
         if self.debug or kwargs.get("debug", False):
+            counts, total_count = _debug_counts(self.debug_counts, id, choice_idx)
+            total_weight = sum(weights)
             print(f"#{id} {title} (Seed:{seed}):")
             for idx in range(len(values)):
                 text = "_".join(["text", str(idx)])
-                count = counts.get(text, 0)
-                print(f"\tInput:{text} Weight:{weights[idx]} ({weights[idx] / total_weight * 100}%) - Count:{count} ({count / self.total_count[id] * 100}%)")
+                count = counts.get(idx, 0)
+                print(f"\tInput:{text} Weight:{weights[idx]} ({weights[idx] / total_weight * 100}%) - Count:{count} ({count / total_count * 100}%)")
 
         return (values[choice_idx],)
 
 
 class StringToolsBalancedChoiceList(StringToolsRandomChoiceList):
-    total_count = {}
-    counts = {}
+    debug_counts = OrderedDict()
     debug = False
 
     @classmethod
@@ -398,12 +423,9 @@ class StringToolsBalancedChoiceList(StringToolsRandomChoiceList):
         if not text_list:
             return ("",)
 
-        flat_list = []
-        for x in text_list:
-            if isinstance(x, list):
-                flat_list.extend(x)
-            else:
-                flat_list.append(x)
+        flat_list = _flatten(text_list, "String Tools Balanced Choice List inputs")
+        if not flat_list:
+            return ("",)
 
         s = seed[0] if isinstance(seed, list) else seed
         random.seed(s)
@@ -417,22 +439,9 @@ class StringToolsBalancedChoiceList(StringToolsRandomChoiceList):
         if isinstance(unique_id, list): unique_id = unique_id[0]
         id = str(unique_id) if unique_id is not None else str(node.get("id", ""))
         
-        counts = self.counts.get(id, None)
-        if counts is None:
-            counts = self.counts[id] = {}
-        
-        total_count = self.total_count.get(id, None)
-        if total_count is None:
-            total_count = self.total_count[id] = 0
-        
         weights = []
         if weight_list is not None:
-            # weight_list も平坦化が必要な可能性があるが、通常は 1つ
-            flat_weights = []
-            for w in weight_list:
-                if isinstance(w, list): flat_weights.extend(w)
-                else: flat_weights.append(w)
-            
+            flat_weights = _flatten(weight_list, "String Tools Balanced Choice List weights")
             if len(flat_weights) == len(flat_list):
                 weights = flat_weights
 
@@ -448,16 +457,13 @@ class StringToolsBalancedChoiceList(StringToolsRandomChoiceList):
                 weights = [1] * len(flat_list)
 
         choice_idx = random.choices(range(len(flat_list)), weights=weights)[0]
-        choice_text = str(choice_idx)
-        counts[choice_text] = counts.get(choice_text, 0) + 1
-        self.total_count[id] += 1
-        total_weight = sum(weights)
-
         if self.debug or kwargs.get("debug", False):
+            counts, total_count = _debug_counts(self.debug_counts, id, choice_idx)
+            total_weight = sum(weights)
             print(f"#{id} {title} (Seed:{seed}):")
             for idx in range(len(flat_list)):
-                count = counts.get(str(idx), 0)
-                print(f"\tInput:{idx} Weight:{weights[idx]} ({weights[idx] / total_weight * 100 if total_weight > 0 else 0}%) - Count:{count} ({count / self.total_count[id] * 100}%)")
+                count = counts.get(idx, 0)
+                print(f"\tInput:{idx} Weight:{weights[idx]} ({weights[idx] / total_weight * 100 if total_weight > 0 else 0}%) - Count:{count} ({count / total_count * 100}%)")
 
         return (flat_list[choice_idx],)
 
